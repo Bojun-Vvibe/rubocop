@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require 'json'
+
 module RuboCop
   module Formatter
     # This formatter displays a YAML configuration file where all cops that
@@ -37,8 +39,86 @@ module RuboCop
       @config_to_allow_offenses = {}
       @detected_styles = {}
 
+      # A Hash wrapper that automatically persists to a tmp file on mutation.
+      # This enables cross-process aggregation when running --auto-gen-config
+      # in parallel: each forked worker writes its state to a PID-keyed file,
+      # and the parent merges all workers' files before generating the todo.
+      class ConfigToAllowHash
+        extend Forwardable
+
+        def_delegators :@data, :[], :key?, :==, :empty?, :each, :each_key, :merge
+
+        def initialize(cop_name, data = {})
+          @cop_name = cop_name
+          @data = data.dup
+          persist! unless @data.empty?
+        end
+
+        def to_h
+          @data.dup
+        end
+
+        def []=(key, value)
+          @data[key] = value
+          persist!
+        end
+
+        def clear
+          @data.clear
+          persist!
+        end
+
+        private
+
+        def persist!
+          tmp_dir = ExcludeLimit.tmp_dir
+          return unless tmp_dir
+
+          dir = tmp_dir.join('config_to_allow', @cop_name.tr('/', '-'))
+          dir.mkpath
+          dir.join("#{Process.pid}.json").write(JSON.dump(@data))
+        end
+      end
+
       class << self
         attr_accessor :config_to_allow_offenses, :detected_styles
+
+        # Reads per-cop config_to_allow state from all per-worker tmp files
+        # and merges them. Called before outputting the todo configuration.
+        def merge_config_from_tmp
+          config_dir = ExcludeLimit.tmp_dir&.join('config_to_allow')
+          return unless config_dir&.directory?
+
+          config_dir.children.each do |cop_dir|
+            next unless cop_dir.directory?
+
+            cop_name = cop_dir.basename.to_s.tr('-', '/')
+            merge_cop_config_from_dir(cop_name, cop_dir)
+          end
+        end
+
+        private
+
+        def merge_cop_config_from_dir(cop_name, cop_dir)
+          cop_dir.children.each do |filepath|
+            next unless filepath.file?
+
+            worker_cfg = JSON.parse(filepath.read)
+            existing = @config_to_allow_offenses[cop_name]
+            @config_to_allow_offenses[cop_name] =
+              existing ? merge_cop_config(existing, worker_cfg) : worker_cfg
+          end
+        end
+
+        def merge_cop_config(existing, incoming)
+          disabled = { 'Enabled' => false }
+          existing = existing.to_h if existing.is_a?(ConfigToAllowHash)
+          return disabled if existing == disabled || incoming == disabled
+          return existing if existing == incoming
+
+          merged = existing.merge(incoming)
+          merged.all? { |k, v| existing.fetch(k, v) == v } ? merged : disabled
+        end
       end
 
       def initialize(output, options = {})
@@ -63,6 +143,8 @@ module RuboCop
       end
 
       def finished(_inspected_files)
+        self.class.merge_config_from_tmp
+
         output.puts format(HEADING, command: command, timestamp: timestamp)
 
         # Syntax isn't a real cop and it can't be disabled.
@@ -118,7 +200,8 @@ module RuboCop
 
       def output_cop(cop_name, offense_count)
         output.puts
-        cfg = self.class.config_to_allow_offenses[cop_name] || {}
+        cfg = self.class.config_to_allow_offenses[cop_name]
+        cfg = (cfg || {}).to_h
         set_max(cfg, cop_name)
 
         # To avoid malformed YAML when potentially reading the config in
